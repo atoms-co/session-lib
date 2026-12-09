@@ -42,7 +42,8 @@ type Client struct {
 type ClientOption func(*Client)
 
 // WithClientKeepAliveTimeout sets the keep-alive timeout sessions. The client will close the session if a heartbeat
-// is stuck for greater than this duration or if the establish message is not acked within this duration.
+// is stuck for greater than this duration, if the establish message is not acked within this duration, or if no
+// ack arrives within this duration of the last one.
 func WithClientKeepAliveTimeout(timeout time.Duration) ClientOption {
 	return func(c *Client) {
 		c.keepAliveTimeout = timeout
@@ -109,14 +110,14 @@ func (c *Client) process(ctx context.Context) {
 		case msg := <-c.in:
 
 			switch {
+			// The server's TTL is on its clock, so the client times out on its own clock instead.
 			case msg.IsEstablished():
 				established, _ := msg.Established()
 				c.server = established.Server
-				expiration.Reset(time.Until(established.Ttl))
+				expiration.Reset(c.keepAliveTimeout)
 
 			case msg.IsHeartbeatAck():
-				ttl, _ := msg.HeartbeatAck()
-				expiration.Reset(time.Until(ttl))
+				expiration.Reset(c.keepAliveTimeout)
 
 			case msg.IsClosed():
 				return

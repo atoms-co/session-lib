@@ -127,12 +127,52 @@ func TestClient_ExpirationEstablished(t *testing.T) {
 		time.Sleep(5 * time.Second)
 		requirex.Element(t, out) // heartbeat 2
 
-		// Not timed out yet
-		time.Sleep(15 * time.Second)
+		// Not timed out yet: 9s since the ack, despite the server's 30s TTL
+		time.Sleep(4 * time.Second)
 		assert.False(t, client.IsClosed())
 
-		// Timed out
-		time.Sleep(15 * time.Second)
+		// Timed out: 11s since the ack
+		time.Sleep(2 * time.Second)
+		assert.True(t, client.IsClosed())
+	})
+}
+
+func TestClient_ClockAheadOfServer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+
+		def := location.NewInstance(location.New("us-west2", "pod1"))
+		client, _, out := session.NewClient(ctx, def)
+		defer client.Close()
+
+		// The server's clock is 9s behind, so each 10s TTL reads as 1s on the client's clock.
+		skew := -9 * time.Second
+		client.Observe(ctx, session.NewEstablishedMessage(time.Now().Add(skew+10*time.Second), location.NewInstance(location.New("us-west2", "pod2"))))
+
+		for i := 0; i < 4; i++ {
+			time.Sleep(5 * time.Second)
+			requirex.Element(t, out) // heartbeat
+			assert.False(t, client.IsClosed())
+			client.Observe(ctx, session.NewHeartbeakAckMessage(time.Now().Add(skew+10*time.Second)))
+		}
+	})
+}
+
+func TestClient_ClockBehindServer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+
+		def := location.NewInstance(location.New("us-west2", "pod1"))
+		client, _, _ := session.NewClient(ctx, def)
+		defer client.Close()
+
+		// The server's clock is 50s ahead, so its TTL must not keep a silent session alive for 60s.
+		client.Observe(ctx, session.NewEstablishedMessage(time.Now().Add(60*time.Second), location.NewInstance(location.New("us-west2", "pod2"))))
+
+		time.Sleep(9 * time.Second)
+		assert.False(t, client.IsClosed())
+
+		time.Sleep(2 * time.Second)
 		assert.True(t, client.IsClosed())
 	})
 }
