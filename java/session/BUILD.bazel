@@ -50,6 +50,7 @@ java_junit5_test(
         ":session",
         "//proto/atoms/lib/net/session:session_java_proto",
         "@co_atoms_go_lib_net_location//java/location",
+        "@maven//:com_google_guava_guava",
         "@maven//:io_grpc_grpc_stub",
         "@maven//:org_junit_jupiter_junit_jupiter_api",
         "@maven//:org_junit_jupiter_junit_jupiter_engine",

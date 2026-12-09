@@ -9,32 +9,50 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import co.atoms.lib.net.location.proto.Instance;
 import co.atoms.lib.net.session.proto.Message;
 import co.atoms.lib.net.session.testing.MutableClock;
+import com.google.common.base.Ticker;
 import io.grpc.stub.StreamObserver;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.Objects;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 public class SessionTest {
 
   private static final Instant INSTANT = Instant.parse("2021-01-01T11:22:33Z");
 
-  private static final MutableClock CLOCK = MutableClock.at(ZoneId.systemDefault(), INSTANT);
   private static final Instance INSTANCE =
       Instance.newBuilder().setId("instance-id").build();
   private static final Instance SERVER =
       Instance.newBuilder().setId("server-id").build();
 
+  // Runs the fixture's session loop; JUnit creates a new instance per test.
+  private final ExecutorService executor = Executors.newSingleThreadExecutor();
+  private @Nullable StreamObserver<Msg> fromServer;
+
+  @AfterEach
+  public void tearDown() throws InterruptedException {
+    // Completing the stream terminates the session, which ends its loop.
+    if (fromServer != null) {
+      fromServer.onCompleted();
+    }
+    executor.shutdown();
+    assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS), "session loop did not stop");
+  }
+
   @Test
   public void streamCompletedBeforeEstablishing() {
-    var deps = setupDeps(CLOCK);
+    var deps = setupDeps();
     var session = deps.session;
 
     // Close the stream
@@ -46,7 +64,7 @@ public class SessionTest {
 
   @Test
   public void sessionClosedBeforeEstablishing() {
-    var deps = setupDeps(CLOCK);
+    var deps = setupDeps();
     var session = deps.session;
 
     var executor = Executors.newSingleThreadExecutor();
@@ -82,16 +100,15 @@ public class SessionTest {
 
   @Test
   public void sessionExpiredBeforeEstablishing() {
-    MutableClock clock = MutableClock.at(ZoneId.systemDefault(), INSTANT);
-
-    var deps = setupDeps(clock);
+    var deps = setupDeps();
+    var elapsed = deps.elapsed;
     var session = deps.session;
 
     // Wait till session is waiting for established
-    assertCondition(() -> clock.getCount() > 3);
+    assertCondition(() -> elapsed.getCount() > 3);
 
-    // Advance clock to expire the session
-    clock.advance(Duration.ofSeconds(11));
+    // Advance elapsed time to expire the session
+    elapsed.advance(Duration.ofSeconds(11));
     session.notifyLock();
 
     assertElementPresent(deps.exceptions, "expected stream to be terminated with an exception");
@@ -100,7 +117,7 @@ public class SessionTest {
 
   @Test
   public void sessionCompletedAfterEstablishing() {
-    var deps = setupDeps(CLOCK);
+    var deps = setupDeps();
     var session = deps.session;
 
     deps.establish();
@@ -124,7 +141,7 @@ public class SessionTest {
 
   @Test
   public void sessionClosedAfterEstablishing() {
-    var deps = setupDeps(CLOCK);
+    var deps = setupDeps();
     var session = deps.session;
 
     deps.establish();
@@ -148,7 +165,7 @@ public class SessionTest {
 
   @Test
   public void sessionSendsClosedMessage() {
-    var deps = setupDeps(CLOCK);
+    var deps = setupDeps();
     var session = deps.session;
 
     deps.establish();
@@ -174,9 +191,7 @@ public class SessionTest {
 
   @Test
   public void sessionExpiredAfterEstablishing() {
-    MutableClock clock = MutableClock.at(ZoneId.systemDefault(), INSTANT);
-
-    var deps = setupDeps(clock);
+    var deps = setupDeps();
     var session = deps.session;
 
     deps.establish();
@@ -191,8 +206,8 @@ public class SessionTest {
     session.sendAsync(toMsg);
     assertElement(deps.sent, toMsg, "expected message to server");
 
-    // Advance clock to expire the session
-    deps.clock.advance(Duration.ofSeconds(11));
+    // Advance elapsed time to expire the session
+    deps.elapsed.advance(Duration.ofSeconds(11));
     session.notifyLock();
 
     assertElementPresent(deps.exceptions);
@@ -201,8 +216,8 @@ public class SessionTest {
 
   @Test
   public void awaitForTermination() {
-    MutableClock clock = MutableClock.at(ZoneId.systemDefault(), INSTANT);
-    var deps = setupDeps(clock);
+    var deps = setupDeps();
+    var elapsed = deps.elapsed;
     var session = deps.session;
 
     var executor = Executors.newSingleThreadExecutor();
@@ -216,13 +231,13 @@ public class SessionTest {
           signals.add(true);
         });
     assertElement(signals, true, "expected awaitEstablishedOrTerminated to start");
-    var count = new AtomicInteger(clock.getCount());
+    var count = new AtomicInteger(elapsed.getCount());
 
     // Wait till session is waiting for awaitEstablishedOrTerminated
-    assertCondition(() -> clock.getCount() > count.get() + 2);
+    assertCondition(() -> elapsed.getCount() > count.get() + 2);
 
-    // Advance clock to stop waiting
-    deps.clock.advance(Duration.ofMillis(301));
+    // Advance elapsed time to stop waiting
+    deps.elapsed.advance(Duration.ofMillis(301));
     session.notifyLock();
 
     assertElement(signals, true, "expected awaitEstablishedOrTerminated to finish");
@@ -237,13 +252,13 @@ public class SessionTest {
           signals.add(true);
         });
     assertElement(signals, true, "expected awaitTerminated to start");
-    count.set(clock.getCount());
+    count.set(elapsed.getCount());
 
     // Wait till session is waiting for awaitEstablishedOrTerminated
-    assertCondition(() -> clock.getCount() > count.get() + 2);
+    assertCondition(() -> elapsed.getCount() > count.get() + 2);
 
-    // Advance clock to stop waiting
-    deps.clock.advance(Duration.ofMillis(301));
+    // Advance elapsed time to stop waiting
+    deps.elapsed.advance(Duration.ofMillis(301));
     session.notifyLock();
 
     assertElement(signals, true, "expected awaitTerminated to finish");
@@ -251,7 +266,7 @@ public class SessionTest {
     assertFalse(session.isEstablished());
 
     // awaitEstablishedOrTerminated methods should finish when session is established
-    count.set(clock.getCount());
+    count.set(elapsed.getCount());
     LinkedBlockingQueue<Boolean> establishedSignals = new LinkedBlockingQueue<>();
     executor.submit(
         () -> {
@@ -260,10 +275,10 @@ public class SessionTest {
           establishedSignals.add(true);
         });
     assertElement(establishedSignals, true, "expected awaitEstablishedOrTerminated to start");
-    count.set(clock.getCount());
+    count.set(elapsed.getCount());
 
     // Wait till session is waiting for awaitEstablishedOrTerminated
-    assertCondition(() -> clock.getCount() > count.get() + 2);
+    assertCondition(() -> elapsed.getCount() > count.get() + 2);
 
     executor.submit(
         () -> {
@@ -282,7 +297,7 @@ public class SessionTest {
     assertTrue(session.isEstablished());
 
     // awaitTerminated methods should finish when session is terminated
-    count.set(clock.getCount());
+    count.set(elapsed.getCount());
     LinkedBlockingQueue<Boolean> terminatedSignals = new LinkedBlockingQueue<>();
     executor.submit(
         () -> {
@@ -291,10 +306,10 @@ public class SessionTest {
           terminatedSignals.add(true);
         });
     assertElement(terminatedSignals, true, "expected awaitTerminated to start");
-    count.set(clock.getCount());
+    count.set(elapsed.getCount());
 
     // Wait till session is waiting for awaitEstablishedOrTerminated
-    assertCondition(() -> clock.getCount() > count.get() + 2);
+    assertCondition(() -> elapsed.getCount() > count.get() + 2);
 
     executor.submit(
         () -> {
@@ -315,8 +330,116 @@ public class SessionTest {
     assertElement(terminatedSignals, true, "expected awaitTerminated to finish");
   }
 
+  @Test
+  public void sessionIgnoresServerClock() {
+    var deps = setupDeps();
+    var elapsed = deps.elapsed;
+    var session = deps.session;
+
+    // The server's clock is an hour behind, so its TTL is already in the past on ours.
+    var established =
+        new Msg(
+            Message.newBuilder()
+                .setEstablished(
+                    Message.Established.newBuilder()
+                        .setTtl(
+                            ProtobufTime.toTimestamp(
+                                Instant.now(deps.clock).minus(Duration.ofHours(1))))
+                        .setServer(SERVER)
+                        .build())
+                .build());
+    deps.in.onNext(established);
+    assertElement(deps.toClient, established, "expected established message from server");
+
+    // Not expired after several expiry checks
+    var count = elapsed.getCount();
+    session.notifyLock();
+    assertCondition(() -> elapsed.getCount() > count + 3);
+    assertFalse(session.isTerminated());
+
+    // Expired once no status arrives for the timeout in elapsed time
+    elapsed.advance(Duration.ofSeconds(11));
+    session.notifyLock();
+
+    assertElementPresent(deps.exceptions);
+    assertCondition(session::isTerminated);
+  }
+
+  @Test
+  public void ackExtendsSessionDespiteServerClock() {
+    var deps = setupDeps();
+    var session = deps.session;
+    var elapsed = deps.elapsed;
+
+    deps.establish();
+
+    // At 6s an ack arrives with a TTL from a server clock an hour behind
+    elapsed.advance(Duration.ofSeconds(6));
+    var ack =
+        new Msg(
+            Message.newBuilder()
+                .setAck(
+                    Message.HeartbeatAck.newBuilder()
+                        .setTtl(
+                            ProtobufTime.toTimestamp(
+                                Instant.now(deps.clock).minus(Duration.ofHours(1)))))
+                .build());
+    deps.in.onNext(ack);
+    assertElement(deps.toClient, ack, "expected ack from server");
+
+    // Alive at 11s, 5s after the ack
+    elapsed.advance(Duration.ofSeconds(5));
+    var count = elapsed.getCount();
+    session.notifyLock();
+    assertCondition(() -> elapsed.getCount() > count + 3);
+    assertFalse(session.isTerminated());
+
+    // Expired at 17s, 11s after the ack
+    elapsed.advance(Duration.ofSeconds(6));
+    session.notifyLock();
+
+    assertElementPresent(deps.exceptions);
+    assertCondition(session::isTerminated);
+  }
+
+  @Test
+  public void sessionIgnoresWallClockJumps() {
+    var deps = setupDeps();
+    var session = deps.session;
+    var elapsed = deps.elapsed;
+
+    deps.establish();
+
+    // The wall clock jumps an hour forward while a second passes
+    deps.clock.advance(Duration.ofHours(1));
+    elapsed.advance(Duration.ofSeconds(1));
+    var count = elapsed.getCount();
+    session.notifyLock();
+    assertCondition(() -> elapsed.getCount() > count + 3);
+    assertFalse(session.isTerminated());
+  }
+
+  @Test
+  public void heartbeatIgnoresWallClockJumps() {
+    var deps = setupDeps();
+
+    deps.establish();
+
+    // The wall clock jumps an hour back, but the heartbeat is still due after its interval
+    deps.clock.advance(Duration.ofHours(-1));
+    deps.elapsed.advance(Duration.ofSeconds(6));
+    deps.session.notifyLock();
+
+    assertElement(
+        deps.sent,
+        new Msg(Messages.createHeartbeat(deps.clock.instant())),
+        "expected heartbeat with the wall-clock timestamp");
+  }
+
   private static class SessionTestDeps {
     final MutableClock clock;
+    // Drives the session's ticker, separately from the wall clock
+    final MutableClock elapsed;
     // Messages sent by the session to the server
     final LinkedBlockingQueue<Msg> sent;
     // Signals when the stream is terminated
@@ -331,6 +454,7 @@ public class SessionTest {
 
     SessionTestDeps(
         MutableClock clock,
+        MutableClock elapsed,
         LinkedBlockingQueue<Msg> sent,
         LinkedBlockingQueue<Boolean> terminated,
         LinkedBlockingQueue<Throwable> exceptions,
@@ -338,6 +462,7 @@ public class SessionTest {
         LinkedBlockingQueue<Msg> toClient,
         Session<Msg, Msg> session) {
       this.clock = clock;
+      this.elapsed = elapsed;
       this.sent = sent;
       this.terminated = terminated;
       this.exceptions = exceptions;
@@ -354,7 +479,16 @@ public class SessionTest {
     }
   }
 
-  private SessionTestDeps setupDeps(MutableClock clock) {
+  private SessionTestDeps setupDeps() {
+    var clock = MutableClock.at(ZoneId.systemDefault(), INSTANT);
+    var elapsed = MutableClock.at(ZoneOffset.UTC, Instant.EPOCH);
+    var ticker =
+        new Ticker() {
+          @Override
+          public long read() {
+            return TimeUnit.MILLISECONDS.toNanos(elapsed.millis());
+          }
+        };
     LinkedBlockingQueue<Msg> sent = new LinkedBlockingQueue<>();
     LinkedBlockingQueue<Boolean> terminated = new LinkedBlockingQueue<>();
     LinkedBlockingQueue<Throwable> exceptions = new LinkedBlockingQueue<>();
@@ -365,8 +499,9 @@ public class SessionTest {
     var session =
         Session.startAsync(
             clock,
+            ticker,
             INSTANCE,
-            Executors.newSingleThreadExecutor(),
+            executor,
             (observer) -> {
               in.set(observer); // called during startAsync, safe to assume it's set after
               return out;
@@ -376,13 +511,16 @@ public class SessionTest {
             () -> false,
             toClient::add);
 
+    fromServer = in.get();
+
     // Wait for establish
     assertElement(
         sent,
         new Msg(Messages.createEstablish(INSTANCE, session.getId())),
         "expected establish message");
 
-    return new SessionTestDeps(clock, sent, terminated, exceptions, in.get(), toClient, session);
+    return new SessionTestDeps(
+        clock, elapsed, sent, terminated, exceptions, in.get(), toClient, session);
   }
 
   private static class Msg {
