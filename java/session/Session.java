@@ -3,6 +3,7 @@ package co.atoms.lib.net.session;
 import co.atoms.lib.net.location.proto.Instance;
 import co.atoms.lib.net.session.proto.Message;
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Ticker;
 import com.google.protobuf.TextFormat;
 import io.grpc.stub.StreamObserver;
 import java.time.Clock;
@@ -58,7 +59,10 @@ public class Session<REQ, RESP> {
   // session is terminated.
   private static final Duration EXPIRATION_TIMEOUT = Duration.ofSeconds(10);
 
+  // Timestamps heartbeats sent to the server.
   private final Clock clock;
+  // Measures elapsed time; unaffected by wall-clock changes.
+  private final Ticker ticker;
   private final String id;
   private final Instance client;
 
@@ -69,8 +73,8 @@ public class Session<REQ, RESP> {
   private final BooleanSupplier verbose;
 
   private volatile @Nullable Instance server;
-  // last time we received a periodic status message
-  private Instant lastStatus;
+  // ticker reading when we last received a periodic status message
+  private volatile long lastStatus;
 
   private volatile boolean established = false;
   private volatile boolean terminated = false;
@@ -78,12 +82,14 @@ public class Session<REQ, RESP> {
 
   private Session(
       Clock clock,
+      Ticker ticker,
       Instance client,
       Function<REQ, Message> unwrapReq,
       Function<Message, RESP> wrapResp,
       BooleanSupplier verbose,
       Consumer<REQ> toClient) {
     this.clock = clock;
+    this.ticker = ticker;
     this.id = UUID.randomUUID().toString();
     this.client = client;
     this.unwrapReq = unwrapReq;
@@ -91,7 +97,7 @@ public class Session<REQ, RESP> {
     this.toClient = toClient;
     this.verbose = verbose;
     this.server = null;
-    this.lastStatus = Instant.now(clock);
+    this.lastStatus = ticker.read();
   }
 
   /**
@@ -118,7 +124,31 @@ public class Session<REQ, RESP> {
       Function<Message, RESP> wrapResp,
       BooleanSupplier verbose,
       Consumer<REQ> toClient) {
-    var session = new Session<REQ, RESP>(clock, instance, unwrapReq, wrapResp, verbose, toClient);
+    return startAsync(
+        clock,
+        Ticker.systemTicker(),
+        instance,
+        executor,
+        method,
+        unwrapReq,
+        wrapResp,
+        verbose,
+        toClient);
+  }
+
+  @VisibleForTesting
+  static <REQ, RESP> Session<REQ, RESP> startAsync(
+      Clock clock,
+      Ticker ticker,
+      Instance instance,
+      ExecutorService executor,
+      ServiceMethod<REQ, RESP> method,
+      Function<REQ, Message> unwrapReq,
+      Function<Message, RESP> wrapResp,
+      BooleanSupplier verbose,
+      Consumer<REQ> toClient) {
+    var session =
+        new Session<REQ, RESP>(clock, ticker, instance, unwrapReq, wrapResp, verbose, toClient);
 
     StreamObserver<RESP> outgoing =
         method.call(
@@ -146,18 +176,17 @@ public class Session<REQ, RESP> {
   private void process(StreamObserver<RESP> outgoing) {
     try {
       LOGGER.info("Starting session {}", this);
-      outgoing.onNext(wrapResp.apply(Messages.createEstablish(client, id)));
-
-      var lastHeartbeat = Instant.now(clock);
+      // Read before sending, so a fast Established isn't overwritten.
+      var lastHeartbeat = ticker.read();
       lastStatus = lastHeartbeat;
+      outgoing.onNext(wrapResp.apply(Messages.createEstablish(client, id)));
 
       // Wait for establish message. Check status in case established message doesn't arrive in
       // time.
       while (!terminated && !established) {
         awaitEstablishedOrTerminated(LOCK_DURATION);
 
-        var now = Instant.now(clock);
-        assertStatusNotExpired(now);
+        assertStatusNotExpired(ticker.read());
       }
 
       // If session is terminated before established, close the stream.
@@ -169,7 +198,7 @@ public class Session<REQ, RESP> {
       }
 
       // Maintain heartbeat before checking for messages to send.
-      lastHeartbeat = updateHeartbeatIfNeeded(outgoing, Instant.now(clock), lastHeartbeat);
+      lastHeartbeat = updateHeartbeatIfNeeded(outgoing, ticker.read(), lastHeartbeat);
 
       while (!terminated) {
         var msg = toServer.poll(LOCK_DURATION.toMillis(), TimeUnit.MILLISECONDS);
@@ -177,7 +206,7 @@ public class Session<REQ, RESP> {
           outgoing.onNext(msg);
         }
 
-        var now = Instant.now(clock);
+        var now = ticker.read();
         lastHeartbeat = updateHeartbeatIfNeeded(outgoing, now, lastHeartbeat);
         assertStatusNotExpired(now);
       }
@@ -191,17 +220,18 @@ public class Session<REQ, RESP> {
     LOGGER.info("Terminated session {}", this);
   }
 
-  private Instant updateHeartbeatIfNeeded(
-      StreamObserver<RESP> outgoing, Instant now, Instant lastHeartbeat) {
-    if (lastHeartbeat.plus(HEARTBEAT_INTERVAL).isBefore(now)) {
-      outgoing.onNext(wrapResp.apply(Messages.createHeartbeat(now)));
+  // Ticker readings are compared by difference, which stays correct if they overflow.
+  private long updateHeartbeatIfNeeded(
+      StreamObserver<RESP> outgoing, long now, long lastHeartbeat) {
+    if (now - lastHeartbeat > HEARTBEAT_INTERVAL.toNanos()) {
+      outgoing.onNext(wrapResp.apply(Messages.createHeartbeat(Instant.now(clock))));
       return now;
     }
     return lastHeartbeat;
   }
 
-  private void assertStatusNotExpired(Instant now) throws Exception {
-    if (lastStatus.plus(EXPIRATION_TIMEOUT).isBefore(now)) {
+  private void assertStatusNotExpired(long now) throws Exception {
+    if (now - lastStatus > EXPIRATION_TIMEOUT.toNanos()) {
       LOGGER.warn(
           "Session {} did not received status response from server in {}. Closing",
           this,
@@ -251,7 +281,8 @@ public class Session<REQ, RESP> {
           return;
         }
 
-        lastStatus = ProtobufTime.toInstant(msg.getEstablished().getTtl());
+        // The server's TTL is on its clock, so track receipt on ours.
+        lastStatus = ticker.read();
         markEstablished(msg.getEstablished().getServer());
         break;
       case ACK:
@@ -261,7 +292,7 @@ public class Session<REQ, RESP> {
               this,
               msg);
         }
-        lastStatus = ProtobufTime.toInstant(msg.getAck().getTtl());
+        lastStatus = ticker.read();
         break;
       case CLOSED:
         LOGGER.info("Session {} closed by server request", this);
@@ -326,10 +357,10 @@ public class Session<REQ, RESP> {
    * must check session status after calling this method.
    */
   public void awaitEstablishedOrTerminated(Duration duration) {
-    var now = Instant.now(clock);
+    var start = ticker.read();
     try {
       synchronized (lock) {
-        while (!established && !terminated && Instant.now(clock).isBefore(now.plus(duration))) {
+        while (!established && !terminated && ticker.read() - start < duration.toNanos()) {
           lock.wait(duration.toMillis());
         }
       }
@@ -368,10 +399,10 @@ public class Session<REQ, RESP> {
    * after the session is established.
    */
   public void awaitTerminated(Duration duration) {
-    var now = Instant.now(clock);
+    var start = ticker.read();
     try {
       synchronized (lock) {
-        while (!terminated && Instant.now(clock).isBefore(now.plus(duration))) {
+        while (!terminated && ticker.read() - start < duration.toNanos()) {
           lock.wait(duration.toMillis());
         }
       }
